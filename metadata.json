@@ -1,0 +1,6 @@
+{
+  "name": "منصة الأستاذ علاء طويرش التعليمية",
+  "description": "منصة تعليمية متكاملة لإدارة الطلاب والدرجات وسجل الحضور والتبليغات والعد التنازلي للامتحان الوزاري.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
