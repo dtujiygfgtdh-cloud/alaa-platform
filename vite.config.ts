@@ -1,8 +1,60 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
+import JavaScriptObfuscator from 'javascript-obfuscator';
 import path from 'path';
-import {defineConfig} from 'vite';
+import {defineConfig, type Plugin} from 'vite';
+
+const VENDOR_CHUNK_PREFIXES = ['vendor-react', 'vendor-firebase', 'vendor-ui'];
+
+function codeObfuscationPlugin(): Plugin {
+  return {
+    name: 'obfuscate-production-app-code',
+    apply: 'build',
+    enforce: 'post',
+    generateBundle(_options, bundle) {
+      for (const [fileName, output] of Object.entries(bundle)) {
+        if (output.type !== 'chunk' || !fileName.endsWith('.js')) {
+          continue;
+        }
+        const baseName = path.basename(fileName);
+        if (VENDOR_CHUNK_PREFIXES.some((prefix) => baseName.startsWith(prefix))) {
+          continue;
+        }
+
+        const result = JavaScriptObfuscator.obfuscate(output.code, {
+          compact: true,
+          controlFlowFlattening: true,
+          controlFlowFlatteningThreshold: 0.35,
+          deadCodeInjection: false,
+          debugProtection: false,
+          disableConsoleOutput: true,
+          identifierNamesGenerator: 'hexadecimal',
+          log: false,
+          numbersToExpressions: true,
+          renameGlobals: false,
+          selfDefending: false,
+          simplify: true,
+          splitStrings: true,
+          splitStringsChunkLength: 10,
+          stringArray: true,
+          stringArrayCallsTransform: true,
+          stringArrayCallsTransformThreshold: 0.5,
+          stringArrayEncoding: ['base64'],
+          stringArrayIndexShift: true,
+          stringArrayRotate: true,
+          stringArrayShuffle: true,
+          stringArrayThreshold: 0.75,
+          target: 'browser',
+          transformObjectKeys: false,
+          unicodeEscapeSequence: false,
+        });
+
+        output.code = result.getObfuscatedCode();
+      }
+    },
+  };
+}
 
 export default defineConfig(() => {
   return {
@@ -27,7 +79,34 @@ export default defineConfig(() => {
           }
         },
       },
+      codeObfuscationPlugin(),
     ],
+    build: {
+      sourcemap: false,
+      rollupOptions: {
+        output: {
+          manualChunks(id: string) {
+            if (!id.includes('node_modules')) {
+              return undefined;
+            }
+            if (id.includes('firebase')) {
+              return 'vendor-firebase';
+            }
+            if (id.includes('lucide-react')) {
+              return 'vendor-ui';
+            }
+            if (
+              id.includes('/react/') ||
+              id.includes('/react-dom/') ||
+              id.includes('/scheduler/')
+            ) {
+              return 'vendor-react';
+            }
+            return 'vendor-ui';
+          },
+        },
+      },
+    },
     // Pre-bundle pre-installed React hook libraries at boot so lazy discovery
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.
     optimizeDeps: {

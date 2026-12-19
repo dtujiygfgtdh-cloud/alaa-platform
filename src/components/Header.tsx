@@ -6,6 +6,7 @@ import { getAccountRoleLabel } from '../utils/storage';
 interface HeaderProps {
   currentUser: UserAccount;
   activeTab: TabKey;
+  unreadChatCount?: number;
   onSelectTab: (tab: TabKey) => void;
   onLogout: () => void;
 }
@@ -13,13 +14,15 @@ interface HeaderProps {
 export function Header({
   currentUser,
   activeTab,
+  unreadChatCount = 0,
   onSelectTab,
   onLogout,
 }: HeaderProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const isAssistant = currentUser.role === 'assistant';
+  const canUseChat = isAssistant || currentUser.role === 'teacher';
 
-  const navItems: { key: TabKey; label: string }[] = [
+  const navItems: { key: TabKey; label: string; badge?: number }[] = [
     { key: 'home', label: 'الرئيسية' },
     { key: 'grades', label: 'الدرجات' },
     ...(isAssistant
@@ -27,6 +30,16 @@ export function Header({
       : []),
     { key: 'attendance', label: 'الحضور والغياب' },
     { key: 'announcements', label: 'التبليغات' },
+    { key: 'summaries', label: 'الملخصات' },
+    ...(canUseChat
+      ? [
+          {
+            key: 'chat' as TabKey,
+            label: 'المراسلة',
+            badge: unreadChatCount > 0 ? unreadChatCount : undefined,
+          },
+        ]
+      : []),
     ...(isAssistant ? [{ key: 'admin' as TabKey, label: 'الحسابات والإدارة' }] : []),
   ];
 
@@ -63,13 +76,18 @@ export function Header({
                 key={item.key}
                 type="button"
                 onClick={() => handleNav(item.key)}
-                className={`px-3.5 py-1.5 text-xs lg:text-[13px] font-semibold rounded-md whitespace-nowrap shrink-0 transition-colors cursor-pointer border ${
+                className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs lg:text-[13px] font-semibold rounded-md whitespace-nowrap shrink-0 transition-colors cursor-pointer border ${
                   isActive
                     ? 'text-[#E5B338] bg-[#E5B338]/15 border-[#E5B338]/30'
                     : 'text-[#8E9BB0] border-transparent hover:text-white hover:bg-white/[0.04]'
                 }`}
               >
-                {item.label}
+                <span>{item.label}</span>
+                {item.badge !== undefined && (
+                  <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#E5B338] text-black text-[10px] font-black font-mono-num flex items-center justify-center shadow-[0_0_8px_rgba(229,179,56,0.5)]">
+                    {item.badge > 99 ? '99+' : item.badge}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -89,11 +107,16 @@ export function Header({
           <button
             type="button"
             onClick={() => setMobileOpen((prev) => !prev)}
-            className="md:hidden inline-flex items-center justify-center w-9 h-9 rounded-md text-[#8E9BB0] hover:text-white hover:bg-white/[0.06] border border-white/[0.08] transition-colors cursor-pointer"
+            className="md:hidden relative inline-flex items-center justify-center w-9 h-9 rounded-md text-[#8E9BB0] hover:text-white hover:bg-white/[0.06] border border-white/[0.08] transition-colors cursor-pointer"
             aria-label={mobileOpen ? 'إغلاق القائمة' : 'فتح القائمة'}
             aria-expanded={mobileOpen}
           >
             {mobileOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
+            {!mobileOpen && unreadChatCount > 0 && canUseChat && (
+              <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-[#E5B338] text-black text-[9px] font-black font-mono-num flex items-center justify-center">
+                {unreadChatCount > 9 ? '9+' : unreadChatCount}
+              </span>
+            )}
           </button>
         </div>
       </div>
@@ -116,13 +139,18 @@ export function Header({
                   key={item.key}
                   type="button"
                   onClick={() => handleNav(item.key)}
-                  className={`text-right px-3 py-2.5 rounded-md text-sm font-semibold transition-colors cursor-pointer border ${
+                  className={`flex items-center justify-between text-right px-3 py-2.5 rounded-md text-sm font-semibold transition-colors cursor-pointer border ${
                     isActive
                       ? 'bg-[#E5B338]/15 text-[#E5B338] border-[#E5B338]/30'
                       : 'text-[#8E9BB0] border-transparent hover:bg-white/[0.04] hover:text-white'
                   }`}
                 >
-                  {item.label}
+                  <span>{item.label}</span>
+                  {item.badge !== undefined && (
+                    <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#E5B338] text-black text-[10px] font-black font-mono-num flex items-center justify-center">
+                      {item.badge > 99 ? '99+' : item.badge}
+                    </span>
+                  )}
                 </button>
               );
             })}

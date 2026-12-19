@@ -1,12 +1,50 @@
 export type Role = 'teacher' | 'assistant' | 'student';
 
-export type TabKey = 'home' | 'grades' | 'daily_grades' | 'attendance' | 'announcements' | 'admin';
+export type TabKey = 'home' | 'grades' | 'daily_grades' | 'attendance' | 'announcements' | 'summaries' | 'chat' | 'admin';
 
 export type AdminSubTab = 'students' | 'groups' | 'grades' | 'attendance' | 'honor_roll' | 'settings';
 
 export type AttendanceStatus = 'present' | 'absent' | 'excused';
 
 export type AnnouncementCategory = 'urgent' | 'exam' | 'schedule' | 'general';
+
+export type ChatMessageType = 'text' | 'image' | 'audio';
+
+export interface ChatMessage {
+  id: string;
+  roomId: string;
+  senderId: string;
+  senderName: string;
+  senderRole: Role;
+  senderIsOwner?: boolean;
+  type: ChatMessageType;
+  text?: string;
+  imageData?: string;
+  audioData?: string;
+  audioDuration?: number;
+  createdAt: string; // ISO timestamp
+}
+
+export interface SummaryImage {
+  id: string;
+  summaryId: string;
+  order: number;
+  dataUrl: string;
+  fileName: string;
+}
+
+export interface StudySummary {
+  id: string;
+  title: string;
+  chapter: string;
+  description?: string;
+  imageIds: string[];
+  authorId: string;
+  authorName: string;
+  authorRole: Role;
+  createdAt: string; // ISO timestamp
+  updatedAt?: string; // ISO timestamp
+}
 
 export interface UserAccount {
   id: string;
@@ -45,6 +83,7 @@ export interface Announcement {
   title: string;
   body: string;
   category: AnnouncementCategory;
+  authorId?: string;
   authorName: string;
   authorRole: Role;
   createdAt: string;

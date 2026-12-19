@@ -1,0 +1,228 @@
+rules_version = '2';
+
+// =============================================================================
+// تنبيه مهم قبل النشر (IMPORTANT — DO NOT DEPLOY BEFORE LINKING FIREBASE AUTH):
+// تعتمد هذه القواعد على هوية Firebase Authentication (request.auth.uid)
+// للتحقق الموثّق من صلاحيات المستخدم على خوادم Google Firestore مباشرةً.
+// لا تقم بنشر (Deploy) هذا الملف في لوحة Firebase إلا بعد ربط تسجيل الدخول
+// بـ Firebase Authentication حتى لا تتوقف حسابات المنصة الحالية عن العمل
+// برسالة permission-denied.
+// =============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // --- Helper Functions ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function actorDoc() {
+      return get(/databases/$(database)/documents/accounts/$(request.auth.uid)).data;
+    }
+
+    function hasAccount() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/accounts/$(request.auth.uid));
+    }
+
+    function actorRole() {
+      return actorDoc().role;
+    }
+
+    function isTeacher() {
+      return hasAccount() && actorRole() == 'teacher';
+    }
+
+    function isAssistant() {
+      return hasAccount() && actorRole() == 'assistant';
+    }
+
+    // أي موظف مصرح له (الأستاذ أو المساعد)
+    function isStaff() {
+      return isTeacher() || isAssistant();
+    }
+
+    // المساعد المالك (أحمد مالك)
+    function isOwnerAssistant() {
+      return isAssistant() && actorDoc().isOwner == true;
+    }
+
+    function isValidGradeData(data) {
+      return data.studentId is string
+        && data.studentId.size() > 0
+        && data.examName is string
+        && data.examName.size() > 0
+        && data.examName.size() <= 180
+        && data.date is string
+        && data.date.size() > 0
+        && data.maxScore is number
+        && data.maxScore > 0
+        && data.maxScore <= 1000
+        && data.score is number
+        && data.score >= 0
+        && data.score <= data.maxScore;
+    }
+
+    function isValidAttendanceData(data) {
+      return data.studentId is string
+        && data.studentId.size() > 0
+        && data.date is string
+        && data.date.size() > 0
+        && data.status in ['present', 'absent', 'excused'];
+    }
+
+    function isValidAnnouncementData(data) {
+      return data.title is string
+        && data.title.size() > 0
+        && data.title.size() <= 200
+        && data.body is string
+        && data.body.size() > 0
+        && data.body.size() <= 3000
+        && data.targetGroup is string
+        && data.targetGroup.size() > 0
+        && data.category in ['urgent', 'exam', 'schedule', 'general'];
+    }
+
+    function isSafeImageDataUrl(url) {
+      return url is string
+        && url.size() > 0
+        && url.size() <= 1000000
+        && url.matches('^data:image/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$');
+    }
+
+    function isSafeAudioDataUrl(url) {
+      return url is string
+        && url.size() > 0
+        && url.size() <= 1000000
+        && url.matches('^data:audio/[a-zA-Z0-9.+-]+(;codecs=[a-zA-Z0-9.,_-]+)?;base64,[A-Za-z0-9+/=]+$');
+    }
+
+    // --- Platform Config (Groups, Settings, Honor Roll) ---
+    match /platform/config {
+      allow read: if hasAccount();
+      // المالك يملك تعديل المجموعات ولوحة الشرف وجميع الإعدادات
+      allow create, delete: if isOwnerAssistant();
+      // المساعد العادي يستطيع تعديل شريط الأخبار وموعد الامتحان فقط دون المساس بالمجموعات أو لوحة الشرف
+      allow update: if isOwnerAssistant()
+        || (
+          isAssistant()
+          && request.resource.data.groups == resource.data.groups
+          && request.resource.data.settings.honorRoll == resource.data.settings.honorRoll
+        );
+    }
+
+    // --- User Accounts ---
+    match /accounts/{accountId} {
+      allow read: if isStaff() || (isSignedIn() && request.auth.uid == accountId);
+      allow create: if isOwnerAssistant();
+      allow delete: if isOwnerAssistant()
+        && accountId != request.auth.uid
+        && resource.data.isOwner != true;
+
+      allow update: if
+        // 1) المساعد المالك يعدّل الحسابات دون إزالة صلاحيته الذاتية
+        (
+          isOwnerAssistant()
+          && (
+            resource.data.isOwner != true
+            || (request.resource.data.isOwner == true && request.resource.data.role == 'assistant')
+          )
+        )
+        // 2) المساعد العادي يستطيع فقط قفل أو فك قفل حساب الطالب
+        || (
+          isAssistant()
+          && resource.data.role == 'student'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isLocked'])
+          && request.resource.data.isLocked is bool
+        )
+        // 3) الطالب يقفل حسابه ذاتياً لمرة واحدة عند أول تسجيل دخول
+        || (
+          isSignedIn()
+          && request.auth.uid == accountId
+          && resource.data.role == 'student'
+          && resource.data.isLocked == false
+          && request.resource.data.isLocked == true
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isLocked', 'lastLoginAt'])
+        )
+        // 4) الأستاذ أو المساعد يحدّث وقت آخر دخول لنفسه فقط
+        || (
+          isStaff()
+          && request.auth.uid == accountId
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastLoginAt'])
+        );
+    }
+
+    // --- Grades (المساعد فقط يضيف/يعدّل/يحذف، الأستاذ يقرأ فقط، الطالب يقرأ درجاته فقط) ---
+    match /grades/{gradeId} {
+      allow read: if isStaff() || (hasAccount() && resource.data.studentId == request.auth.uid);
+      allow create, update: if isAssistant() && isValidGradeData(request.resource.data);
+      allow delete: if isAssistant();
+    }
+
+    // --- Attendance (المساعد فقط يضيف/يعدّل/يحذف، الأستاذ يقرأ فقط، الطالب يقرأ سجله فقط) ---
+    match /attendance/{recordId} {
+      allow read: if isStaff() || (hasAccount() && resource.data.studentId == request.auth.uid);
+      allow create, update: if isAssistant() && isValidAttendanceData(request.resource.data);
+      allow delete: if isAssistant();
+    }
+
+    // --- Announcements (الأستاذ والمساعد ينشران، المساعد يحذف أي تبليغ، الأستاذ يحذف تبليغاته فقط) ---
+    match /announcements/{annId} {
+      allow read: if hasAccount();
+      allow create: if isStaff()
+        && isValidAnnouncementData(request.resource.data)
+        && request.resource.data.authorId == request.auth.uid
+        && request.resource.data.authorRole == actorRole();
+      allow update: if isStaff()
+        && isValidAnnouncementData(request.resource.data)
+        && (isAssistant() || (isTeacher() && resource.data.authorId == request.auth.uid));
+      allow delete: if isAssistant()
+        || (isTeacher() && resource.data.authorId == request.auth.uid);
+    }
+
+    // --- Study Summaries & Images (الكل يقرأ، الأستاذ والمساعد فقط يضيفان/يعدّلان/يحذفان) ---
+    match /summaries/{summaryId} {
+      allow read: if hasAccount();
+      allow create: if isStaff()
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.chapter is string
+        && request.resource.data.chapter.size() > 0
+        && request.resource.data.authorId == request.auth.uid;
+      allow update: if isStaff()
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.chapter is string
+        && request.resource.data.chapter.size() > 0;
+      allow delete: if isStaff();
+    }
+
+    match /summary_images/{imageId} {
+      allow read: if hasAccount();
+      allow create, update: if isStaff()
+        && request.resource.data.summaryId is string
+        && isSafeImageDataUrl(request.resource.data.dataUrl);
+      allow delete: if isStaff();
+    }
+
+    // --- Internal Staff Chat (محصورة تماماً بالأستاذ والمساعدين فقط) ---
+    match /chat_messages/{messageId} {
+      allow read: if isStaff();
+      allow create: if isStaff()
+        && request.resource.data.senderId == request.auth.uid
+        && request.resource.data.senderRole == actorRole()
+        && request.resource.data.type in ['text', 'image', 'audio']
+        && (!('imageData' in request.resource.data) || isSafeImageDataUrl(request.resource.data.imageData))
+        && (!('audioData' in request.resource.data) || isSafeAudioDataUrl(request.resource.data.audioData));
+      allow delete: if isOwnerAssistant()
+        || (isStaff() && resource.data.senderId == request.auth.uid);
+      allow update: if false;
+    }
+
+    // --- Default Deny All Other Paths ---
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

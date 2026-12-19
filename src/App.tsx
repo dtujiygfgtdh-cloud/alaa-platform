@@ -5,11 +5,15 @@ import {
   AnnouncementCategory,
   AttendanceRecord,
   AttendanceStatus,
+  ChatMessage,
+  ChatMessageType,
   GradeRecord,
   HonorRollConfig,
   PlatformSettings,
   PlatformState,
   Role,
+  StudySummary,
+  SummaryImage,
   TabKey,
   UserAccount,
 } from './types';
@@ -35,21 +39,41 @@ import {
   fsDeleteMultipleAccountsAndRecords,
   fsDeleteAnnouncement,
   fsDeleteAttendance,
+  fsDeleteChatMessage,
   fsDeleteGrade,
   fsDeleteGradesBatch,
   fsDeleteGroupBatch,
+  fsDeleteSummaryWithImages,
+  fsLockStudentSelfOnLogin,
+  fsRecordStaffLogin,
   fsRenameGroupBatch,
   fsResetAllData,
   fsSaveConfig,
+  fsSaveSummaryWithImages,
+  fsSendChatMessage,
   fsUnlockAllAccounts,
-  fsUpdateAccountFields,
+  fsUpdateAccountLock,
   fsUpsertAccount,
   fsUpsertAnnouncement,
   fsUpsertAttendance,
   fsUpsertGrade,
   fsUpsertGradesBatch,
+  subscribeToChatMessages,
   subscribeToPlatformData,
+  subscribeToSummaries,
+  subscribeToSummaryImages,
 } from './services/firestoreSync';
+import {
+  ASSISTANTS_GROUP_ROOM_ID,
+  buildChatRoomsForUser,
+  countUnreadForRoom,
+  getAccessibleRoomIds,
+  loadChatMuted,
+  loadChatReadMap,
+  playNotificationChime,
+  saveChatMuted,
+  saveChatReadMap,
+} from './utils/chatHelpers';
 import { LoginScreen } from './components/LoginScreen';
 import { Header } from './components/Header';
 import { HomeView } from './components/HomeView';
@@ -57,6 +81,9 @@ import { GradesView } from './components/GradesView';
 import { DailyGradeBatchItem, DailyGradesView } from './components/DailyGradesView';
 import { AttendanceView } from './components/AttendanceView';
 import { AnnouncementsView } from './components/AnnouncementsView';
+import { SummariesView } from './components/SummariesView';
+import { SummaryFormDraftImage } from './components/SummaryFormModal';
+import { ChatView } from './components/ChatView';
 import { AdminPanel } from './components/AdminPanel';
 import { EditGradeModal } from './components/EditGradeModal';
 import { EditAccountModal } from './components/EditAccountModal';
@@ -85,6 +112,40 @@ export default function App() {
   const permissionAlertedRef = useRef(false);
   const lastProtectionAlertRef = useRef(0);
   const initialSeedStateRef = useRef<PlatformState>(state);
+
+  // Staff internal chat state (teacher & assistants only)
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [activeChatRoomId, setActiveChatRoomId] = useState<string>(
+    ASSISTANTS_GROUP_ROOM_ID
+  );
+  const [chatReadMap, setChatReadMap] = useState<Record<string, string>>({});
+  const [chatMuted, setChatMuted] = useState<boolean>(() => loadChatMuted());
+
+  // Study summaries state (all logged-in users view; teacher & assistants manage)
+  const [studySummaries, setStudySummaries] = useState<StudySummary[]>([]);
+  const [summaryImages, setSummaryImages] = useState<SummaryImage[]>([]);
+  const chatMutedRef = useRef(chatMuted);
+  const activeTabRef = useRef(activeTab);
+  const activeChatRoomIdRef = useRef(activeChatRoomId);
+  const chatInitialLoadedRef = useRef(false);
+  const seenChatIdsRef = useRef<Set<string>>(new Set());
+  const accountsRef = useRef(state.accounts);
+
+  useEffect(() => {
+    chatMutedRef.current = chatMuted;
+  }, [chatMuted]);
+
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+
+  useEffect(() => {
+    activeChatRoomIdRef.current = activeChatRoomId;
+  }, [activeChatRoomId]);
+
+  useEffect(() => {
+    accountsRef.current = state.accounts;
+  }, [state.accounts]);
 
   // Keep LocalStorage synced as an instant local cache
   useEffect(() => {
@@ -174,6 +235,20 @@ export default function App() {
 
   const reportSyncError = useCallback(
     (info: { code?: string; message?: string; error?: string }) => {
+      if (info.code === 'auth-denied') {
+        showToast(
+          info.message || info.error || 'غير مصرح لك بتنفيذ هذه العملية.',
+          'error'
+        );
+        return;
+      }
+      if (info.code === 'invalid-input') {
+        showToast(
+          info.message || info.error || 'البيانات المدخلة غير صالحة.',
+          'error'
+        );
+        return;
+      }
       if (info.code === 'permission-denied') {
         if (!permissionAlertedRef.current) {
           permissionAlertedRef.current = true;
@@ -262,17 +337,310 @@ export default function App() {
 
   const isAssistant = currentUser?.role === 'assistant';
   const isOwner = isOwnerAssistant(currentUser);
+  const canUseChat = isAssistant || currentUser?.role === 'teacher';
 
-  // Ensure ONLY assistants can open the admin panel or daily exams tab
+  // Live Firestore subscription for study summaries & their images (all authenticated roles)
   useEffect(() => {
-    if (
-      currentUser &&
-      !isAssistant &&
-      (activeTab === 'admin' || activeTab === 'daily_grades')
-    ) {
+    if (!currentUser) {
+      setStudySummaries([]);
+      setSummaryImages([]);
+      return;
+    }
+
+    const unsubSummaries = subscribeToSummaries(
+      (list) => setStudySummaries(list),
+      (err) => reportSyncError(err)
+    );
+    const unsubSummaryImages = subscribeToSummaryImages(
+      (list) => setSummaryImages(list),
+      (err) => reportSyncError(err)
+    );
+
+    return () => {
+      unsubSummaries();
+      unsubSummaryImages();
+    };
+  }, [currentUser, reportSyncError]);
+
+  const handleSaveSummary = async (payload: {
+    summaryId?: string;
+    title: string;
+    chapter: string;
+    description?: string;
+    images: SummaryFormDraftImage[];
+  }): Promise<boolean> => {
+    if (!currentUser || !canUseChat) {
+      showToast('إضافة أو تعديل الملخصات صلاحية خاصة بالأستاذ والمساعدين.', 'error');
+      return false;
+    }
+
+    const isEditing = Boolean(payload.summaryId);
+    const existing = isEditing
+      ? studySummaries.find((s) => s.id === payload.summaryId)
+      : undefined;
+    const summaryId = existing ? existing.id : generateId('sum');
+    const nowIso = new Date().toISOString();
+
+    const imagesToUpsert: SummaryImage[] = payload.images.map((img, idx) => ({
+      id: img.id,
+      summaryId,
+      order: idx,
+      dataUrl: img.dataUrl,
+      fileName: img.fileName,
+    }));
+
+    const keptIds = new Set(imagesToUpsert.map((img) => img.id));
+    const imageIdsToDelete = existing
+      ? existing.imageIds.filter((id) => !keptIds.has(id))
+      : [];
+
+    const summaryDoc: StudySummary = {
+      id: summaryId,
+      title: payload.title,
+      chapter: payload.chapter,
+      description: payload.description,
+      imageIds: imagesToUpsert.map((img) => img.id),
+      authorId: existing ? existing.authorId : currentUser.id,
+      authorName: existing ? existing.authorName : currentUser.name,
+      authorRole: existing ? existing.authorRole : currentUser.role,
+      createdAt: existing ? existing.createdAt : nowIso,
+      updatedAt: isEditing ? nowIso : undefined,
+    };
+
+    try {
+      await fsSaveSummaryWithImages(
+        currentUser.id,
+        summaryDoc,
+        imagesToUpsert,
+        imageIdsToDelete
+      );
+      showToast(
+        isEditing
+          ? 'تم حفظ تعديلات الملخص بنجاح ومزامنتها مع الطلبة.'
+          : 'تم نشر الملخص الجديد بنجاح وإتاحته لجميع الطلبة.'
+      );
+      return true;
+    } catch (err) {
+      reportSyncError(err as { code?: string; message?: string; error?: string });
+      return false;
+    }
+  };
+
+  const handleDeleteSummary = (summary: StudySummary) => {
+    if (!currentUser || !canUseChat) {
+      showToast('حذف الملخصات صلاحية خاصة بالأستاذ والمساعدين.', 'error');
+      return;
+    }
+    const actorId = currentUser.id;
+    setPendingConfirm({
+      title: 'حذف الملخص الدراسي',
+      description: `هل أنت متأكد من حذف ملخص (${summary.title}) وجميع صوره نهائياً من المنصة؟`,
+      confirmLabel: 'حذف نهائي',
+      destructive: true,
+      onConfirm: () => {
+        setPendingConfirm(null);
+        fsDeleteSummaryWithImages(actorId, summary.id, summary.imageIds)
+          .then(() => showToast('تم حذف الملخص بنجاح.', 'info'))
+          .catch((err) => reportSyncError(err));
+      },
+    });
+  };
+
+  // Ensure role-restricted tabs remain protected
+  useEffect(() => {
+    if (!currentUser) return;
+    if (!isAssistant && (activeTab === 'admin' || activeTab === 'daily_grades')) {
       setActiveTab('home');
     }
-  }, [currentUser, isAssistant, activeTab]);
+    if (!canUseChat && activeTab === 'chat') {
+      setActiveTab('home');
+    }
+  }, [currentUser, isAssistant, canUseChat, activeTab]);
+
+  // Load read timestamps & subscribe to live Firestore chat ONLY for teacher & assistants
+  useEffect(() => {
+    if (!currentUser || !canUseChat) {
+      setChatMessages([]);
+      setChatReadMap({});
+      chatInitialLoadedRef.current = false;
+      seenChatIdsRef.current = new Set();
+      return;
+    }
+
+    setChatReadMap(loadChatReadMap(currentUser.id));
+    chatInitialLoadedRef.current = false;
+    seenChatIdsRef.current = new Set();
+
+    const unsubChat = subscribeToChatMessages(
+      (incoming) => {
+        const accessible = getAccessibleRoomIds(currentUser, accountsRef.current);
+
+        // On first snapshot, seed seen IDs so old messages don't chime
+        if (!chatInitialLoadedRef.current) {
+          chatInitialLoadedRef.current = true;
+          incoming.forEach((m) => seenChatIdsRef.current.add(m.id));
+          setChatMessages(incoming);
+          return;
+        }
+
+        // Detect brand-new incoming messages from other staff members
+        const newlyArrived = incoming.filter(
+          (m) =>
+            !seenChatIdsRef.current.has(m.id) &&
+            m.senderId !== currentUser.id &&
+            accessible.has(m.roomId)
+        );
+        incoming.forEach((m) => seenChatIdsRef.current.add(m.id));
+
+        if (newlyArrived.length > 0) {
+          if (!chatMutedRef.current) {
+            playNotificationChime();
+          }
+          const latest = newlyArrived[newlyArrived.length - 1];
+          const viewingThisRoom =
+            activeTabRef.current === 'chat' &&
+            activeChatRoomIdRef.current === latest.roomId;
+          if (!viewingThisRoom) {
+            const snippet =
+              latest.type === 'image'
+                ? 'أرسل صورة'
+                : latest.type === 'audio'
+                ? 'أرسل تسجيلاً صوتياً'
+                : latest.text || '';
+            showToast(
+              `رسالة جديدة من ${latest.senderName}: ${snippet.slice(0, 48)}`,
+              'info'
+            );
+          }
+        }
+
+        setChatMessages(incoming);
+      },
+      (err) => reportSyncError(err)
+    );
+
+    return () => {
+      unsubChat();
+    };
+  }, [currentUser, canUseChat, reportSyncError, showToast]);
+
+  // Mark active room as read automatically while user is inside Chat tab
+  useEffect(() => {
+    if (!currentUser || !canUseChat || activeTab !== 'chat') return;
+    const roomMsgs = chatMessages.filter((m) => m.roomId === activeChatRoomId);
+    const latestTs =
+      roomMsgs.length > 0
+        ? roomMsgs[roomMsgs.length - 1].createdAt
+        : new Date().toISOString();
+
+    setChatReadMap((prev) => {
+      if (prev[activeChatRoomId] && prev[activeChatRoomId] >= latestTs) {
+        return prev;
+      }
+      const next = { ...prev, [activeChatRoomId]: latestTs };
+      saveChatReadMap(currentUser.id, next);
+      return next;
+    });
+  }, [currentUser, canUseChat, activeTab, activeChatRoomId, chatMessages]);
+
+  const unreadChatCount = useMemo(() => {
+    if (!currentUser || !canUseChat) return 0;
+    const rooms = buildChatRoomsForUser(currentUser, state.accounts);
+    return rooms.reduce(
+      (sum, room) =>
+        sum +
+        countUnreadForRoom(
+          chatMessages,
+          room.id,
+          currentUser.id,
+          chatReadMap[room.id]
+        ),
+      0
+    );
+  }, [currentUser, canUseChat, state.accounts, chatMessages, chatReadMap]);
+
+  const handleToggleChatMute = () => {
+    setChatMuted((prev) => {
+      const next = !prev;
+      saveChatMuted(next);
+      showToast(
+        next ? 'تم كتم صوت إشعارات المراسلة.' : 'تم تفعيل صوت إشعارات المراسلة.',
+        'info'
+      );
+      return next;
+    });
+  };
+
+  const handleSendChatMessage = async (payload: {
+    roomId: string;
+    type: ChatMessageType;
+    text?: string;
+    imageData?: string;
+    audioData?: string;
+    audioDuration?: number;
+  }): Promise<boolean> => {
+    if (!currentUser || !canUseChat) return false;
+    const newMsg: ChatMessage = {
+      id: generateId('msg'),
+      roomId: payload.roomId,
+      senderId: currentUser.id,
+      senderName: currentUser.name,
+      senderRole: currentUser.role,
+      senderIsOwner: isOwner ? true : undefined,
+      type: payload.type,
+      text: payload.text,
+      imageData: payload.imageData,
+      audioData: payload.audioData,
+      audioDuration: payload.audioDuration,
+      createdAt: new Date().toISOString(),
+    };
+
+    // Optimistic idempotent update
+    seenChatIdsRef.current.add(newMsg.id);
+    setChatMessages((prev) =>
+      prev.some((m) => m.id === newMsg.id) ? prev : [...prev, newMsg]
+    );
+
+    try {
+      await fsSendChatMessage(currentUser.id, newMsg);
+      return true;
+    } catch (err) {
+      setChatMessages((prev) => prev.filter((m) => m.id !== newMsg.id));
+      reportSyncError(err as { code?: string; message?: string; error?: string });
+      return false;
+    }
+  };
+
+  const handleDeleteChatMessage = (msg: ChatMessage) => {
+    if (!currentUser || !canUseChat || (msg.senderId !== currentUser.id && !isOwner)) {
+      showToast('غير مصرح لك بحذف هذه الرسالة.', 'error');
+      return;
+    }
+    const actorId = currentUser.id;
+    const prevSnapshot = msg;
+    setPendingConfirm({
+      title: 'حذف الرسالة',
+      description: 'هل تريد حذف هذه الرسالة من المحادثة لدى الجميع؟',
+      confirmLabel: 'حذف',
+      destructive: true,
+      onConfirm: () => {
+        setChatMessages((prev) => prev.filter((m) => m.id !== msg.id));
+        setPendingConfirm(null);
+        fsDeleteChatMessage(actorId, msg.id)
+          .then(() => showToast('تم حذف الرسالة.', 'info'))
+          .catch((err) => {
+            setChatMessages((prev) =>
+              prev.some((m) => m.id === prevSnapshot.id)
+                ? prev
+                : [...prev, prevSnapshot].sort((a, b) =>
+                    a.createdAt.localeCompare(b.createdAt)
+                  )
+            );
+            reportSyncError(err);
+          });
+      },
+    });
+  };
 
   const summaries = useMemo(() => computeStudentSummaries(state), [state]);
   const allGroups = useMemo(
@@ -314,12 +682,15 @@ export default function App() {
     setActiveTab('home');
 
     // Sync lock / lastLoginAt immediately to Firestore across all devices
-    fsUpdateAccountFields(
-      account.id,
-      account.role === 'student'
-        ? { isLocked: true, lastLoginAt: loginTimestamp }
-        : { lastLoginAt: loginTimestamp }
-    ).catch((err) => reportSyncError(err));
+    if (account.role === 'student') {
+      fsLockStudentSelfOnLogin(account.id, loginTimestamp).catch((err) =>
+        reportSyncError(err)
+      );
+    } else {
+      fsRecordStaffLogin(account.id, loginTimestamp).catch((err) =>
+        reportSyncError(err)
+      );
+    }
 
     if (account.role === 'student') {
       showToast(
@@ -357,7 +728,7 @@ export default function App() {
     group?: string;
     parentPhone?: string;
   }): boolean => {
-    if (!isOwner) {
+    if (!currentUser || !isOwner) {
       showToast('إضافة الحسابات صلاحية خاصة بالمساعد المالك (أحمد مالك).', 'error');
       return false;
     }
@@ -381,22 +752,31 @@ export default function App() {
       createdAt: getTodayDateString(),
     };
 
+    const actorId = currentUser.id;
     setState((prev) => ({
       ...prev,
       accounts: [...prev.accounts, newAcc],
     }));
-    fsUpsertAccount(newAcc).catch((err) => reportSyncError(err));
-    showToast(`تمت إضافة حساب (${payload.name}) ومزامنته على السحابة.`);
+    fsUpsertAccount(actorId, newAcc)
+      .then(() => showToast(`تمت إضافة حساب (${payload.name}) ومزامنته على السحابة.`))
+      .catch((err) => {
+        setState((prev) => ({
+          ...prev,
+          accounts: prev.accounts.filter((a) => a.id !== newAcc.id),
+        }));
+        reportSyncError(err);
+      });
     return true;
   };
 
   const handleSaveEditedAccount = (updated: UserAccount) => {
-    if (!isOwner) {
+    if (!currentUser || !isOwner) {
       showToast('تعديل بيانات الحسابات صلاحية خاصة بالمساعد المالك (أحمد مالك).', 'error');
       setEditingAccount(null);
       return;
     }
-    const targetIsOwner = isOwnerAssistant(updated);
+    const prevAccount = state.accounts.find((a) => a.id === updated.id);
+    const targetIsOwner = isOwnerAssistant(prevAccount || updated);
     const normalized: UserAccount = targetIsOwner
       ? {
           ...updated,
@@ -407,43 +787,80 @@ export default function App() {
       ? {
           ...updated,
           password: ASSISTANT_DEFAULT_PASSWORD,
+          isOwner: false,
         }
-      : updated;
+      : {
+          ...updated,
+          isOwner: false,
+        };
+    const actorId = currentUser.id;
     setState((prev) => ({
       ...prev,
       accounts: prev.accounts.map((a) => (a.id === normalized.id ? normalized : a)),
     }));
     setEditingAccount(null);
-    fsUpsertAccount(normalized).catch((err) => reportSyncError(err));
-    showToast(`تم تحديث بيانات حساب (${normalized.name}) بنجاح.`);
+    fsUpsertAccount(actorId, normalized)
+      .then(() => showToast(`تم تحديث بيانات حساب (${normalized.name}) بنجاح.`))
+      .catch((err) => {
+        if (prevAccount) {
+          setState((prev) => ({
+            ...prev,
+            accounts: prev.accounts.map((a) => (a.id === prevAccount.id ? prevAccount : a)),
+          }));
+        }
+        reportSyncError(err);
+      });
   };
 
   const handleToggleLock = (studentId: string, lock: boolean) => {
+    if (!currentUser || !isAssistant) {
+      showToast('قفل أو فك قفل الحسابات صلاحية خاصة بالمساعدين فقط.', 'error');
+      return;
+    }
     const target = state.accounts.find((a) => a.id === studentId);
+    if (!target || target.role !== 'student') {
+      showToast('لا يمكن قفل أو فك قفل هذا الحساب.', 'error');
+      return;
+    }
+    const prevLock = target.isLocked;
+    const actorId = currentUser.id;
     setState((prev) => ({
       ...prev,
       accounts: prev.accounts.map((a) =>
         a.id === studentId ? { ...a, isLocked: lock } : a
       ),
     }));
-    fsUpdateAccountFields(studentId, { isLocked: lock }).catch((err) =>
-      reportSyncError(err)
-    );
-    if (target) {
-      showToast(
-        lock
-          ? `تم قفل حساب (${target.name}) يدوياً.`
-          : `تم فك قفل حساب (${target.name}) وأصبح متاحاً للدخول من أي جهاز.`
-      );
-    }
+    fsUpdateAccountLock(actorId, studentId, lock)
+      .then(() =>
+        showToast(
+          lock
+            ? `تم قفل حساب (${target.name}) يدوياً.`
+            : `تم فك قفل حساب (${target.name}) وأصبح متاحاً للدخول من أي جهاز.`
+        )
+      )
+      .catch((err) => {
+        setState((prev) => ({
+          ...prev,
+          accounts: prev.accounts.map((a) =>
+            a.id === studentId ? { ...a, isLocked: prevLock } : a
+          ),
+        }));
+        reportSyncError(err);
+      });
   };
 
   const handleUnlockAllLocked = () => {
+    if (!currentUser || !isAssistant) {
+      showToast('فك قفل الحسابات صلاحية خاصة بالمساعدين فقط.', 'error');
+      return;
+    }
     const lockedIds = state.accounts
       .filter((a) => a.role === 'student' && a.isLocked)
       .map((a) => a.id);
     if (lockedIds.length === 0) return;
 
+    const actorId = currentUser.id;
+    const lockedIdSet = new Set(lockedIds);
     setPendingConfirm({
       title: 'فك قفل جميع الحسابات المقفلة',
       description: `هل تريد فك قفل (${lockedIds.length}) حساب طالب مقفل دفعة واحدة وإتاحتها للدخول من جديد على جميع الأجهزة؟`,
@@ -456,13 +873,26 @@ export default function App() {
           ),
         }));
         setPendingConfirm(null);
-        fsUnlockAllAccounts(lockedIds).catch((err) => reportSyncError(err));
-        showToast(`تم فك قفل (${lockedIds.length}) حساب ومزامنتها فوراً.`);
+        fsUnlockAllAccounts(actorId, lockedIds)
+          .then(() => showToast(`تم فك قفل (${lockedIds.length}) حساب ومزامنتها فوراً.`))
+          .catch((err) => {
+            setState((prev) => ({
+              ...prev,
+              accounts: prev.accounts.map((a) =>
+                lockedIdSet.has(a.id) ? { ...a, isLocked: true } : a
+              ),
+            }));
+            reportSyncError(err);
+          });
       },
     });
   };
 
   const handleCopyCredentials = async (account: UserAccount) => {
+    if (!isAssistant) {
+      showToast('نسخ بيانات الدخول صلاحية خاصة بالمساعدين فقط.', 'error');
+      return;
+    }
     const text = `بيانات الدخول - منصة الأستاذ علاء طويرش التعليمية\nالاسم: ${account.name}\nالكود التعريفي: ${account.code}\nكلمة المرور: ${account.password}`;
     try {
       await navigator.clipboard.writeText(text);
@@ -473,15 +903,16 @@ export default function App() {
   };
 
   const handleDeleteAccount = (account: UserAccount) => {
-    if (!isOwner) {
+    if (!currentUser || !isOwner) {
       showToast('حذف الطلاب والمساعدين صلاحية خاصة بالمساعد المالك (أحمد مالك).', 'error');
       return;
     }
-    if (account.id === currentUser?.id || isOwnerAssistant(account)) {
+    if (account.id === currentUser.id || isOwnerAssistant(account)) {
       showToast('لا يمكن حذف حساب المساعد المالك.', 'error');
       return;
     }
     const isStudent = account.role === 'student';
+    const actorId = currentUser.id;
     setPendingConfirm({
       title: isStudent ? 'حذف حساب الطالب' : 'حذف الحساب المسجل',
       description: isStudent
@@ -496,6 +927,7 @@ export default function App() {
         const attendanceIds = isStudent
           ? state.attendance.filter((r) => r.studentId === account.id).map((r) => r.id)
           : [];
+        const prevSnapshot = state;
 
         setState((prev) => ({
           ...prev,
@@ -508,27 +940,30 @@ export default function App() {
             : prev.attendance,
         }));
         setPendingConfirm(null);
-        fsDeleteAccountAndRecords(account.id, gradeIds, attendanceIds).catch((err) =>
-          reportSyncError(err)
-        );
-        showToast(`تم حذف حساب (${account.name}).`, 'info');
+        fsDeleteAccountAndRecords(actorId, account.id, gradeIds, attendanceIds)
+          .then(() => showToast(`تم حذف حساب (${account.name}).`, 'info'))
+          .catch((err) => {
+            setState(prevSnapshot);
+            reportSyncError(err);
+          });
       },
     });
   };
 
   const handleDeleteMultipleAccounts = (accountsToDelete: UserAccount[]) => {
-    if (!isOwner) {
+    if (!currentUser || !isOwner) {
       showToast('حذف الحسابات المسجلة صلاحية خاصة بالمساعد المالك (أحمد مالك).', 'error');
       return;
     }
     const safeTargets = accountsToDelete.filter(
-      (a) => a.id !== currentUser?.id && !isOwnerAssistant(a)
+      (a) => a.id !== currentUser.id && !isOwnerAssistant(a)
     );
     if (safeTargets.length === 0) return;
 
     const targetIds = safeTargets.map((a) => a.id);
     const targetIdSet = new Set(targetIds);
     const studentCount = safeTargets.filter((a) => a.role === 'student').length;
+    const actorId = currentUser.id;
 
     setPendingConfirm({
       title: `حذف (${safeTargets.length}) حساب مسجل`,
@@ -545,6 +980,7 @@ export default function App() {
         const attendanceIds = state.attendance
           .filter((r) => targetIdSet.has(r.studentId))
           .map((r) => r.id);
+        const prevSnapshot = state;
 
         setState((prev) => ({
           ...prev,
@@ -553,63 +989,80 @@ export default function App() {
           attendance: prev.attendance.filter((r) => !targetIdSet.has(r.studentId)),
         }));
         setPendingConfirm(null);
-        fsDeleteMultipleAccountsAndRecords(targetIds, gradeIds, attendanceIds).catch(
-          (err) => reportSyncError(err)
-        );
-        showToast(`تم حذف (${safeTargets.length}) حساب ومزامنتها فوراً.`, 'info');
+        fsDeleteMultipleAccountsAndRecords(actorId, targetIds, gradeIds, attendanceIds)
+          .then(() => showToast(`تم حذف (${safeTargets.length}) حساب ومزامنتها فوراً.`, 'info'))
+          .catch((err) => {
+            setState(prevSnapshot);
+            reportSyncError(err);
+          });
       },
     });
   };
 
   const handleUpdateHonorRoll = (honorRoll: HonorRollConfig) => {
-    if (!isOwner) {
+    if (!currentUser || !isOwner) {
       showToast('التحكم بلوحة الشرف صلاحية خاصة بالمساعد المالك (أحمد مالك).', 'error');
       return;
     }
+    const prevSettings = state.settings;
     const nextSettings: PlatformSettings = {
       ...state.settings,
       honorRoll,
     };
+    const actorId = currentUser.id;
     setState((prev) => ({
       ...prev,
       settings: nextSettings,
     }));
-    fsSaveConfig(allGroups, nextSettings).catch((err) => reportSyncError(err));
-    showToast('تم حفظ تحديثات لوحة الشرف ومزامنتها على جميع الأجهزة.');
+    fsSaveConfig(actorId, allGroups, nextSettings, 'owner')
+      .then(() => showToast('تم حفظ تحديثات لوحة الشرف ومزامنتها على جميع الأجهزة.'))
+      .catch((err) => {
+        setState((prev) => ({ ...prev, settings: prevSettings }));
+        reportSyncError(err);
+      });
   };
 
   // --- Groups CRUD (Owner Assistant full control + real-time Firestore sync) ---
   const handleAddGroup = (groupName: string): boolean => {
-    if (!isOwner) {
+    if (!currentUser || !isOwner) {
       showToast('إضافة المجموعات صلاحية خاصة بالمساعد المالك (أحمد مالك).', 'error');
       return false;
     }
+    const clean = groupName.trim();
+    if (!clean) return false;
     const exists = allGroups.some(
-      (g) => g.trim().toLowerCase() === groupName.trim().toLowerCase()
+      (g) => g.trim().toLowerCase() === clean.toLowerCase()
     );
     if (exists) return false;
-    const nextGroups = [...allGroups, groupName.trim()];
+    const prevGroups = state.groups;
+    const nextGroups = [...allGroups, clean];
+    const actorId = currentUser.id;
     setState((prev) => ({
       ...prev,
       groups: nextGroups,
     }));
-    fsSaveConfig(nextGroups, state.settings).catch((err) => reportSyncError(err));
-    showToast(`تم إنشاء المجموعة (${groupName}) بنجاح.`);
+    fsSaveConfig(actorId, nextGroups, state.settings, 'owner')
+      .then(() => showToast(`تم إنشاء المجموعة (${clean}) بنجاح.`))
+      .catch((err) => {
+        setState((prev) => ({ ...prev, groups: prevGroups }));
+        reportSyncError(err);
+      });
     return true;
   };
 
   const handleRenameGroup = (oldName: string, newName: string): boolean => {
-    if (!isOwner) {
+    if (!currentUser || !isOwner) {
       showToast('تعديل المجموعات صلاحية خاصة بالمساعد المالك (أحمد مالك).', 'error');
       return false;
     }
+    const cleanNew = newName.trim();
+    if (!cleanNew) return false;
     const exists = allGroups.some(
       (g) =>
-        g.trim().toLowerCase() === newName.trim().toLowerCase() &&
+        g.trim().toLowerCase() === cleanNew.toLowerCase() &&
         g !== oldName
     );
     if (exists) return false;
-    const cleanNew = newName.trim();
     const nextGroups = allGroups.map((g) => (g === oldName ? cleanNew : g));
     const studentIds = state.accounts
       .filter((a) => a.role === 'student' && a.group === oldName)
@@ -617,6 +1070,8 @@ export default function App() {
     const announcementIds = state.announcements
       .filter((ann) => ann.targetGroup === oldName)
       .map((ann) => ann.id);
+    const prevSnapshot = state;
+    const actorId = currentUser.id;
 
     setState((prev) => ({
       ...prev,
@@ -629,18 +1084,23 @@ export default function App() {
       ),
     }));
     fsRenameGroupBatch(
+      actorId,
       nextGroups,
       state.settings,
       cleanNew,
       studentIds,
       announcementIds
-    ).catch((err) => reportSyncError(err));
-    showToast(`تم تعديل اسم المجموعة إلى (${cleanNew}).`);
+    )
+      .then(() => showToast(`تم تعديل اسم المجموعة إلى (${cleanNew}).`))
+      .catch((err) => {
+        setState(prevSnapshot);
+        reportSyncError(err);
+      });
     return true;
   };
 
   const handleDeleteGroup = (groupName: string) => {
-    if (!isOwner) {
+    if (!currentUser || !isOwner) {
       showToast('حذف المجموعات صلاحية خاصة بالمساعد المالك (أحمد مالك).', 'error');
       return;
     }
@@ -658,6 +1118,7 @@ export default function App() {
     }
 
     const fallbackGroup = remainingGroups[0];
+    const actorId = currentUser.id;
     setPendingConfirm({
       title: 'حذف المجموعة',
       description:
@@ -668,6 +1129,7 @@ export default function App() {
       destructive: true,
       onConfirm: () => {
         const studentIdsToMove = studentsInGroup.map((s) => s.id);
+        const prevSnapshot = state;
         setState((prev) => ({
           ...prev,
           groups: remainingGroups,
@@ -682,17 +1144,22 @@ export default function App() {
         }));
         setPendingConfirm(null);
         fsDeleteGroupBatch(
+          actorId,
           remainingGroups,
           state.settings,
           studentIdsToMove,
           studentsInGroup.length > 0 ? fallbackGroup : undefined
-        ).catch((err) => reportSyncError(err));
-        showToast(`تم حذف مجموعة (${groupName}).`, 'info');
+        )
+          .then(() => showToast(`تم حذف مجموعة (${groupName}).`, 'info'))
+          .catch((err) => {
+            setState(prevSnapshot);
+            reportSyncError(err);
+          });
       },
     });
   };
 
-  // --- Grades CRUD ---
+  // --- Grades CRUD (Verified Assistant only) ---
   const handleAddGrade = (payload: {
     studentId: string;
     examName: string;
@@ -701,30 +1168,87 @@ export default function App() {
     date: string;
     notes?: string;
   }) => {
+    if (!currentUser || !isAssistant) {
+      showToast('إضافة الدرجات صلاحية خاصة بالمساعدين فقط.', 'error');
+      return;
+    }
+    if (
+      !payload.examName.trim() ||
+      !Number.isFinite(payload.maxScore) ||
+      payload.maxScore <= 0 ||
+      !Number.isFinite(payload.score) ||
+      payload.score < 0 ||
+      payload.score > payload.maxScore
+    ) {
+      showToast('يرجى التأكد من صحة الدرجة واسم الامتحان.', 'error');
+      return;
+    }
     const newGrade: GradeRecord = {
       id: generateId('gr'),
       ...payload,
+      examName: payload.examName.trim(),
     };
+    const actorId = currentUser.id;
     setState((prev) => ({
       ...prev,
       grades: [newGrade, ...prev.grades],
     }));
-    fsUpsertGrade(newGrade).catch((err) => reportSyncError(err));
-    showToast('تم حفظ الدرجة ومزامنتها فوراً مع جميع الأجهزة.');
+    fsUpsertGrade(actorId, newGrade)
+      .then(() => showToast('تم حفظ الدرجة ومزامنتها فوراً مع جميع الأجهزة.'))
+      .catch((err) => {
+        setState((prev) => ({
+          ...prev,
+          grades: prev.grades.filter((g) => g.id !== newGrade.id),
+        }));
+        reportSyncError(err);
+      });
   };
 
   const handleSaveEditedGrade = (updated: GradeRecord) => {
+    if (!currentUser || !isAssistant) {
+      showToast('تعديل الدرجات صلاحية خاصة بالمساعدين فقط.', 'error');
+      setEditingGrade(null);
+      return;
+    }
+    if (
+      !updated.examName.trim() ||
+      !Number.isFinite(updated.maxScore) ||
+      updated.maxScore <= 0 ||
+      !Number.isFinite(updated.score) ||
+      updated.score < 0 ||
+      updated.score > updated.maxScore
+    ) {
+      showToast('يرجى التأكد من صحة الدرجة المدخلة.', 'error');
+      return;
+    }
+    const prevGrade = state.grades.find((g) => g.id === updated.id);
+    const actorId = currentUser.id;
     setState((prev) => ({
       ...prev,
       grades: prev.grades.map((g) => (g.id === updated.id ? updated : g)),
     }));
     setEditingGrade(null);
-    fsUpsertGrade(updated).catch((err) => reportSyncError(err));
-    showToast('تم تحديث درجة الطالب بنجاح.');
+    fsUpsertGrade(actorId, updated)
+      .then(() => showToast('تم تحديث درجة الطالب بنجاح.'))
+      .catch((err) => {
+        if (prevGrade) {
+          setState((prev) => ({
+            ...prev,
+            grades: prev.grades.map((g) => (g.id === prevGrade.id ? prevGrade : g)),
+          }));
+        }
+        reportSyncError(err);
+      });
   };
 
   const handleDeleteGrade = (grade: GradeRecord) => {
+    if (!currentUser || !isAssistant) {
+      showToast('حذف الدرجات صلاحية خاصة بالمساعدين فقط.', 'error');
+      return;
+    }
     const st = state.accounts.find((a) => a.id === grade.studentId);
+    const actorId = currentUser.id;
+    const prevGrade = grade;
     setPendingConfirm({
       title: 'حذف الدرجة',
       description: `هل تريد حذف درجة (${grade.examName}) للطالب (${st?.name || 'الطالب'})؟`,
@@ -736,19 +1260,32 @@ export default function App() {
           grades: prev.grades.filter((g) => g.id !== grade.id),
         }));
         setPendingConfirm(null);
-        fsDeleteGrade(grade.id).catch((err) => reportSyncError(err));
-        showToast('تم حذف الدرجة من السجل.', 'info');
+        fsDeleteGrade(actorId, grade.id)
+          .then(() => showToast('تم حذف الدرجة من السجل.', 'info'))
+          .catch((err) => {
+            setState((prev) => ({
+              ...prev,
+              grades: prev.grades.some((g) => g.id === prevGrade.id)
+                ? prev.grades
+                : [prevGrade, ...prev.grades],
+            }));
+            reportSyncError(err);
+          });
       },
     });
   };
 
-  // --- Attendance CRUD ---
+  // --- Attendance CRUD (Verified Assistant only) ---
   const handleRecordAttendance = (payload: {
     studentId: string;
     date: string;
     status: AttendanceStatus;
     notes?: string;
   }) => {
+    if (!currentUser || !isAssistant) {
+      showToast('تسجيل الحضور والغياب صلاحية خاصة بالمساعدين فقط.', 'error');
+      return;
+    }
     const st = state.accounts.find((a) => a.id === payload.studentId);
     const existing = state.attendance.find(
       (r) => r.studentId === payload.studentId && r.date === payload.date
@@ -756,6 +1293,8 @@ export default function App() {
     const recordToSave: AttendanceRecord = existing
       ? { ...existing, status: payload.status, notes: payload.notes }
       : { id: generateId('att'), ...payload };
+    const prevSnapshot = state.attendance;
+    const actorId = currentUser.id;
 
     setState((prev) => {
       const idx = prev.attendance.findIndex((r) => r.id === recordToSave.id);
@@ -767,21 +1306,33 @@ export default function App() {
       return { ...prev, attendance: [recordToSave, ...prev.attendance] };
     });
 
-    fsUpsertAttendance(recordToSave).catch((err) => reportSyncError(err));
-
     const label =
       payload.status === 'present'
         ? 'حاضر'
         : payload.status === 'absent'
         ? 'غائب'
         : 'مجاز';
-    showToast(
-      `تم تسجيل (${st?.name || 'الطالب'}) كـ "${label}" بتاريخ ${payload.date}.`,
-      payload.status === 'absent' ? 'info' : 'success'
-    );
+
+    fsUpsertAttendance(actorId, recordToSave)
+      .then(() =>
+        showToast(
+          `تم تسجيل (${st?.name || 'الطالب'}) كـ "${label}" بتاريخ ${payload.date}.`,
+          payload.status === 'absent' ? 'info' : 'success'
+        )
+      )
+      .catch((err) => {
+        setState((prev) => ({ ...prev, attendance: prevSnapshot }));
+        reportSyncError(err);
+      });
   };
 
   const handleDeleteAttendance = (record: AttendanceRecord) => {
+    if (!currentUser || !isAssistant) {
+      showToast('حذف سجلات الحضور صلاحية خاصة بالمساعدين فقط.', 'error');
+      return;
+    }
+    const actorId = currentUser.id;
+    const prevRecord = record;
     setPendingConfirm({
       title: 'حذف سجل الحضور',
       description: `هل تريد حذف سجل الحضور بتاريخ ${record.date}؟`,
@@ -793,54 +1344,110 @@ export default function App() {
           attendance: prev.attendance.filter((r) => r.id !== record.id),
         }));
         setPendingConfirm(null);
-        fsDeleteAttendance(record.id).catch((err) => reportSyncError(err));
-        showToast('تم حذف السجل بنجاح.', 'info');
+        fsDeleteAttendance(actorId, record.id)
+          .then(() => showToast('تم حذف السجل بنجاح.', 'info'))
+          .catch((err) => {
+            setState((prev) => ({
+              ...prev,
+              attendance: prev.attendance.some((r) => r.id === prevRecord.id)
+                ? prev.attendance
+                : [prevRecord, ...prev.attendance],
+            }));
+            reportSyncError(err);
+          });
       },
     });
   };
 
-  // --- Settings & Announcements ---
+  // --- Settings (Verified Assistant only; preserves honorRoll server-side) ---
   const handleUpdateSettings = (settings: PlatformSettings) => {
+    if (!currentUser || !isAssistant) {
+      showToast('تحديث إعدادات المنصة صلاحية خاصة بالمساعدين فقط.', 'error');
+      return;
+    }
+    const prevSettings = state.settings;
+    const nextSettings: PlatformSettings = {
+      ...settings,
+      honorRoll: isOwner ? settings.honorRoll : state.settings.honorRoll,
+    };
+    const actorId = currentUser.id;
     setState((prev) => ({
       ...prev,
-      settings,
+      settings: nextSettings,
     }));
-    fsSaveConfig(allGroups, settings).catch((err) => reportSyncError(err));
-    showToast('تم تحديث شريط التنبيهات وموعد الامتحان الوزاري على جميع الأجهزة.');
+    fsSaveConfig(actorId, allGroups, nextSettings, isOwner ? 'owner' : 'assistant')
+      .then(() => showToast('تم تحديث شريط التنبيهات وموعد الامتحان الوزاري على جميع الأجهزة.'))
+      .catch((err) => {
+        setState((prev) => ({ ...prev, settings: prevSettings }));
+        reportSyncError(err);
+      });
   };
 
+  // --- Announcements (Verified Teacher or Assistant only) ---
   const handleAddAnnouncement = (payload: {
     title: string;
     body: string;
     category: AnnouncementCategory;
     targetGroup: string;
   }) => {
-    if (!currentUser) return;
+    if (!currentUser || !canUseChat) {
+      showToast('نشر التبليغات صلاحية خاصة بالأستاذ والمساعدين فقط.', 'error');
+      return;
+    }
+    if (!payload.title.trim() || !payload.body.trim()) {
+      showToast('يرجى كتابة عنوان التبليغ ونصه.', 'error');
+      return;
+    }
     const newAnn: Announcement = {
       id: generateId('ann'),
-      title: payload.title,
-      body: payload.body,
+      title: payload.title.trim(),
+      body: payload.body.trim(),
       category: payload.category,
       targetGroup: payload.targetGroup,
+      authorId: currentUser.id,
       authorName: currentUser.name,
       authorRole: currentUser.role,
       createdAt: getTodayDateString(),
     };
+    const actorId = currentUser.id;
     setState((prev) => ({
       ...prev,
       announcements: [newAnn, ...prev.announcements],
     }));
-    fsUpsertAnnouncement(newAnn).catch((err) => reportSyncError(err));
-    showToast(
-      payload.category === 'urgent'
-        ? 'تم نشر التبليغ المهم وسيظهر فوراً في شريط الصفحة الرئيسية.'
-        : payload.targetGroup === 'الكل'
-        ? 'تم إرسال الإشعار لجميع الطلبة بنجاح.'
-        : `تم إرسال الإشعار إلى مجموعة (${payload.targetGroup}).`
-    );
+    fsUpsertAnnouncement(actorId, newAnn)
+      .then(() =>
+        showToast(
+          payload.category === 'urgent'
+            ? 'تم نشر التبليغ المهم وسيظهر فوراً في شريط الصفحة الرئيسية.'
+            : payload.targetGroup === 'الكل'
+            ? 'تم إرسال الإشعار لجميع الطلبة بنجاح.'
+            : `تم إرسال الإشعار إلى مجموعة (${payload.targetGroup}).`
+        )
+      )
+      .catch((err) => {
+        setState((prev) => ({
+          ...prev,
+          announcements: prev.announcements.filter((a) => a.id !== newAnn.id),
+        }));
+        reportSyncError(err);
+      });
   };
 
   const handleDeleteAnnouncement = (ann: Announcement) => {
+    if (!currentUser || !canUseChat) {
+      showToast('حذف التبليغات صلاحية خاصة بالأستاذ والمساعدين فقط.', 'error');
+      return;
+    }
+    const isOwnByTeacher =
+      currentUser.role === 'teacher' &&
+      ((ann.authorId && ann.authorId === currentUser.id) ||
+        (!ann.authorId && ann.authorName === currentUser.name));
+    if (!isAssistant && !isOwnByTeacher) {
+      showToast('لا يمكنك حذف تبليغ قام بنشره مستخدم آخر.', 'error');
+      return;
+    }
+    const actorId = currentUser.id;
+    const prevAnn = ann;
     setPendingConfirm({
       title: 'حذف التبليغ',
       description: `هل أنت متأكد من حذف التبليغ "${ann.title}"؟`,
@@ -852,13 +1459,22 @@ export default function App() {
           announcements: prev.announcements.filter((a) => a.id !== ann.id),
         }));
         setPendingConfirm(null);
-        fsDeleteAnnouncement(ann.id).catch((err) => reportSyncError(err));
-        showToast('تم حذف التبليغ.', 'info');
+        fsDeleteAnnouncement(actorId, ann.id)
+          .then(() => showToast('تم حذف التبليغ.', 'info'))
+          .catch((err) => {
+            setState((prev) => ({
+              ...prev,
+              announcements: prev.announcements.some((a) => a.id === prevAnn.id)
+                ? prev.announcements
+                : [prevAnn, ...prev.announcements],
+            }));
+            reportSyncError(err);
+          });
       },
     });
   };
 
-  // --- Daily Exams Batch Publish ---
+  // --- Daily Exams Batch Publish (Verified Assistant only) ---
   const handlePublishDailyBatch = (payload: {
     examName: string;
     maxScore: number;
@@ -867,12 +1483,22 @@ export default function App() {
     entries: DailyGradeBatchItem[];
     notifyStudents: boolean;
   }) => {
-    if (!currentUser) return;
+    if (!currentUser || !isAssistant) {
+      showToast('نشر دفعات الدرجات اليومية صلاحية خاصة بالمساعدين فقط.', 'error');
+      return;
+    }
+    if (!payload.examName.trim() || !Number.isFinite(payload.maxScore) || payload.maxScore <= 0) {
+      showToast('بيانات الامتحان غير صالحة.', 'error');
+      return;
+    }
 
     const upsertedGrades: GradeRecord[] = [];
     const nextGrades = [...state.grades];
 
     payload.entries.forEach((entry) => {
+      if (!Number.isFinite(entry.score) || entry.score < 0 || entry.score > payload.maxScore) {
+        return;
+      }
       const existingIdx = nextGrades.findIndex(
         (g) =>
           g.studentId === entry.studentId &&
@@ -892,7 +1518,7 @@ export default function App() {
         const created: GradeRecord = {
           id: generateId('gr'),
           studentId: entry.studentId,
-          examName: payload.examName,
+          examName: payload.examName.trim(),
           score: entry.score,
           maxScore: payload.maxScore,
           date: payload.date,
@@ -903,21 +1529,29 @@ export default function App() {
       }
     });
 
+    if (upsertedGrades.length === 0) {
+      showToast('لا توجد درجات صالحة للنشر.', 'error');
+      return;
+    }
+
     const newAnnouncement: Announcement | undefined = payload.notifyStudents
       ? {
           id: generateId('ann'),
-          title: `نشر نتائج: ${payload.examName}`,
-          body: `تم نشر درجات (${payload.examName}) بتاريخ ${payload.date} لـ ${
+          title: `نشر نتائج: ${payload.examName.trim()}`,
+          body: `تم نشر درجات (${payload.examName.trim()}) بتاريخ ${payload.date} لـ ${
             payload.group === 'الكل' ? 'جميع الطلبة' : payload.group
           } (الدرجة العظمى: ${payload.maxScore}). يرجى الدخول إلى تبويب «الدرجات» للاطلاع على نتيجتك.`,
           category: 'exam',
           targetGroup: payload.group,
+          authorId: currentUser.id,
           authorName: currentUser.name,
           authorRole: currentUser.role,
           createdAt: getTodayDateString(),
         }
       : undefined;
 
+    const prevSnapshot = state;
+    const actorId = currentUser.id;
     setState((prev) => ({
       ...prev,
       grades: nextGrades,
@@ -926,28 +1560,38 @@ export default function App() {
         : prev.announcements,
     }));
 
-    fsUpsertGradesBatch(upsertedGrades, newAnnouncement).catch((err) =>
-      reportSyncError(err)
-    );
-
-    showToast(
-      payload.notifyStudents
-        ? `تم نشر (${payload.entries.length}) درجة ومزامنتها مع إرسال تبليغ للطلبة.`
-        : `تم نشر (${payload.entries.length}) درجة ومزامنتها فوراً مع جميع الأجهزة.`
-    );
+    fsUpsertGradesBatch(actorId, upsertedGrades, newAnnouncement)
+      .then(() =>
+        showToast(
+          payload.notifyStudents
+            ? `تم نشر (${upsertedGrades.length}) درجة ومزامنتها مع إرسال تبليغ للطلبة.`
+            : `تم نشر (${upsertedGrades.length}) درجة ومزامنتها فوراً مع جميع الأجهزة.`
+        )
+      )
+      .catch((err) => {
+        setState(prevSnapshot);
+        reportSyncError(err);
+      });
   };
 
   const handleDeleteDailyBatch = (examName: string, date: string) => {
+    if (!currentUser || !isAssistant) {
+      showToast('حذف دفعات الدرجات صلاحية خاصة بالمساعدين فقط.', 'error');
+      return;
+    }
     const idsToDelete = state.grades
       .filter((g) => g.examName === examName && g.date === date)
       .map((g) => g.id);
+    if (idsToDelete.length === 0) return;
 
+    const actorId = currentUser.id;
     setPendingConfirm({
       title: 'حذف دفعة الامتحان',
       description: `هل أنت متأكد من حذف جميع درجات امتحان (${examName}) بتاريخ ${date} وعددها (${idsToDelete.length}) سجل؟`,
       confirmLabel: 'حذف الكل',
       destructive: true,
       onConfirm: () => {
+        const prevGrades = state.grades;
         setState((prev) => ({
           ...prev,
           grades: prev.grades.filter(
@@ -955,17 +1599,22 @@ export default function App() {
           ),
         }));
         setPendingConfirm(null);
-        fsDeleteGradesBatch(idsToDelete).catch((err) => reportSyncError(err));
-        showToast(`تم حذف دفعة امتحان (${examName}).`, 'info');
+        fsDeleteGradesBatch(actorId, idsToDelete)
+          .then(() => showToast(`تم حذف دفعة امتحان (${examName}).`, 'info'))
+          .catch((err) => {
+            setState((prev) => ({ ...prev, grades: prevGrades }));
+            reportSyncError(err);
+          });
       },
     });
   };
 
   const handleRequestResetData = () => {
-    if (!isOwner) {
+    if (!currentUser || !isOwner) {
       showToast('استعادة البيانات صلاحية خاصة بالمساعد المالك (أحمد مالك).', 'error');
       return;
     }
+    const actorId = currentUser.id;
     setPendingConfirm({
       title: 'استعادة البيانات التجريبية',
       description:
@@ -973,11 +1622,17 @@ export default function App() {
       confirmLabel: 'نعم، استعادة الافتراضي',
       destructive: true,
       onConfirm: () => {
+        const prevSnapshot = state;
         const fresh = resetPlatformState();
         setState(fresh);
         setPendingConfirm(null);
-        fsResetAllData(fresh).catch((err) => reportSyncError(err));
-        showToast('تمت استعادة البيانات التجريبية الافتراضية ومزامنتها.');
+        fsResetAllData(actorId, fresh)
+          .then(() => showToast('تمت استعادة البيانات التجريبية الافتراضية ومزامنتها.'))
+          .catch((err) => {
+            setState(prevSnapshot);
+            savePlatformState(prevSnapshot);
+            reportSyncError(err);
+          });
       },
     });
   };
@@ -1004,6 +1659,7 @@ export default function App() {
       <Header
         currentUser={currentUser}
         activeTab={activeTab}
+        unreadChatCount={unreadChatCount}
         onSelectTab={setActiveTab}
         onLogout={handleLogout}
       />
@@ -1054,6 +1710,33 @@ export default function App() {
             state={state}
             onAddAnnouncement={handleAddAnnouncement}
             onDeleteAnnouncement={handleDeleteAnnouncement}
+          />
+        )}
+
+        {activeTab === 'summaries' && (
+          <SummariesView
+            currentUser={currentUser}
+            summaries={studySummaries}
+            images={summaryImages}
+            onSaveSummary={handleSaveSummary}
+            onDeleteSummary={handleDeleteSummary}
+            onError={(text) => showToast(text, 'error')}
+          />
+        )}
+
+        {activeTab === 'chat' && canUseChat && (
+          <ChatView
+            currentUser={currentUser}
+            accounts={state.accounts}
+            messages={chatMessages}
+            activeRoomId={activeChatRoomId}
+            onSelectRoom={setActiveChatRoomId}
+            readMap={chatReadMap}
+            muted={chatMuted}
+            onToggleMute={handleToggleChatMute}
+            onSendMessage={handleSendChatMessage}
+            onDeleteMessage={handleDeleteChatMessage}
+            onError={(text) => showToast(text, 'error')}
           />
         )}
 
